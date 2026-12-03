@@ -1,0 +1,197 @@
+# -*- coding: utf-8 -*-
+"""mcp_diet_unused.py -- which configured MCP servers were never called lately?
+
+    python mcp_diet_unused.py                         # config autodetect, last 30 days
+    python mcp_diet_unused.py --days 14
+    python mcp_diet_unused.py --config path.json --transcripts "path/to/*.jsonl"
+
+WHY THIS EXISTS
+  One shared daemon saves memory, processes, sockets and locks. It does not save tokens:
+  the token cost of an MCP server is its tool list, which the client sends to the model on
+  every session whatever the transport. The only thing that cuts tokens is not loading
+  servers you never use. This script finds them by READING THE FACT (tool calls in your
+  session transcripts), not by guessing which ones you "might need".
+
+HOW
+  1. Servers: the names in the client config (load_servers() from mcp_diet_verify.py).
+  2. Calls: every transcript line is a JSON event. An assistant event carries
+     message.content blocks; {"type": "tool_use", "name": "mcp__<server>__<tool>"} is a
+     call. A client replaces every character outside letters, digits, "_" and "-" in the
+     server name with "_" when it builds the tool name, so the configured name is
+     normalised the same way before matching ("my.server" -> "my_server").
+  3. Window: only events whose `timestamp` is within the last --days count as calls. The
+     last-called date ignores the window, so you can see HOW stale an unused server is.
+
+  The report says how many transcript files and events were scanned and which files could
+  not be read. A scan of nothing would call every server unused, so it is an error.
+
+WHAT TO CHANGE
+  For Claude Code, `disabledMcpServers` (a list of server names, kept per project in
+  ~/.claude.json) turns a server off for one project; removing "mcpServers.<name>" turns it
+  off everywhere. This script prints both options and never edits anything.
+
+EXIT  0 = the scan ran (even if servers are unused) | 1 = no transcript found, or none
+      could be parsed | 2 = no usable client config | 4 = this script crashed.
+Test: _test_mcp_diet.py
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mcp_diet_verify as verify            # noqa: E402
+
+DEFAULT_TRANSCRIPTS = os.path.join("~", ".claude", "projects", "*", "*.jsonl")
+
+
+def normalise(name):
+    """The server-name part of a tool name: anything but letters, digits, _ and - -> _."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+def parse_time(value):
+    """ISO-8601 string -> aware UTC datetime, or None when it is missing or unreadable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return when.astimezone(datetime.timezone.utc)
+
+
+def match_server(tool_name, by_norm):
+    """'mcp__<server>__<tool>' -> normalised server key, longest match wins; else None."""
+    if not isinstance(tool_name, str) or not tool_name.startswith("mcp__"):
+        return None
+    rest = tool_name[len("mcp__"):]
+    best = None
+    for norm in by_norm:
+        if rest.startswith(norm + "__") and (best is None or len(norm) > len(best)):
+            best = norm
+    return best
+
+
+def scan(paths, servers, now, days):
+    """Count MCP tool calls per configured server.
+
+    -> dict(files, events, bad_lines, unreadable [(path, reason)], untimed,
+            calls {name: n in window}, last {name: datetime of newest call, any age})
+    """
+    by_norm = {}
+    for name in servers:
+        by_norm.setdefault(normalise(name), []).append(name)
+    cutoff = now - datetime.timedelta(days=days)
+    res = {"files": 0, "events": 0, "bad_lines": 0, "unreadable": [], "untimed": 0,
+           "calls": dict.fromkeys(servers, 0), "last": {}}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = list(fh)
+        except (OSError, UnicodeDecodeError) as exc:
+            res["unreadable"].append((path, str(exc)))
+            continue
+        res["files"] += 1
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                res["bad_lines"] += 1
+                continue
+            if not isinstance(event, dict):
+                res["bad_lines"] += 1
+                continue
+            res["events"] += 1
+            message = event.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            when = parse_time(event.get("timestamp"))
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                norm = match_server(block.get("name"), by_norm)
+                if norm is None:
+                    continue
+                if when is None:
+                    res["untimed"] += 1
+                    continue
+                for name in by_norm[norm]:
+                    if name not in res["last"] or when > res["last"][name]:
+                        res["last"][name] = when
+                    if when >= cutoff:
+                        res["calls"][name] += 1
+    return res
+
+
+def main(argv=None, now=None):
+    ap = argparse.ArgumentParser(description="list MCP servers with no recent tool calls")
+    ap.add_argument("--config", help="path to a client config (default: autodetect)")
+    ap.add_argument("--transcripts", default=DEFAULT_TRANSCRIPTS,
+                    help="glob of .jsonl session transcripts (default: %(default)s)")
+    ap.add_argument("--days", type=int, default=30, help="window in days (default 30)")
+    args = ap.parse_args(argv)
+    if args.days < 1:
+        ap.error("--days must be at least 1")
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+
+    try:
+        servers, cfg_path = verify.load_servers(args.config)
+    except ValueError as exc:
+        print("FAIL: %s" % exc)
+        return 2
+    paths = sorted(glob.glob(os.path.expanduser(args.transcripts)))
+    if not paths:
+        print("FAIL: no transcript files match %s -- wrong glob? Nothing was scanned, so "
+              "no server can be called unused." % args.transcripts)
+        return 1
+    res = scan(paths, servers, now, args.days)
+    print("config: %s (%d server(s))" % (cfg_path, len(servers)))
+    print("scanned: %d transcript file(s), %d event(s), last %d day(s)"
+          % (res["files"], res["events"], args.days))
+    for path, reason in res["unreadable"]:
+        print("  could not read %s: %s" % (path, reason))
+    if res["bad_lines"]:
+        print("  skipped %d line(s) that were not a JSON object" % res["bad_lines"])
+    if res["untimed"]:
+        print("  ignored %d MCP call(s) with no readable timestamp" % res["untimed"])
+    if res["events"] == 0:
+        print("FAIL: no events could be parsed from %d file(s). Nothing was scanned, so "
+              "no server can be called unused." % len(paths))
+        return 1
+
+    width = max([len("server")] + [len(n) for n in servers])
+    print("%-*s  %6s  %-10s  %s" % (width, "server", "calls", "last call", "verdict"))
+    unused = []
+    for name in sorted(servers):
+        n = res["calls"][name]
+        last = res["last"].get(name)
+        print("%-*s  %6d  %-10s  %s" % (width, name, n,
+                                        last.strftime("%Y-%m-%d") if last else "never",
+                                        "used" if n else "UNUSED"))
+        if not n:
+            unused.append(name)
+    for name in unused:
+        print('  %s: remove "mcpServers.%s" or add "%s" to disabledMcpServers for this '
+              'project (this script edits nothing)' % (cfg_path, name, name))
+    print("%d of %d server(s) unused in the last %d day(s)"
+          % (len(unused), len(servers), args.days))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except BaseException as exc:        # crash-guard: own death must not read as "scanned"
+        print("CRASH: %r" % (exc,))
+        sys.exit(4)

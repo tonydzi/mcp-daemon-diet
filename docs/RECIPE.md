@@ -107,3 +107,5 @@ call one real tool - the config can be perfect while the daemon serves nothing.
 the client regardless of transport. One daemon saves memory, processes, sockets and
 upstream locks - not a single token. To cut tokens, disable servers you do not need in a
 given project (`disabledMcpServers` in Claude Code) or use a client that defers schemas.
+`python scripts/mcp_diet_unused.py` lists the configured servers your recent session
+transcripts never called, and names the config entry for each.
