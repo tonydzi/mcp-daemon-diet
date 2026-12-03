@@ -4,6 +4,7 @@
     python mcp_diet_unused.py                         # config autodetect, last 30 days
     python mcp_diet_unused.py --days 14
     python mcp_diet_unused.py --config path.json --transcripts "path/to/*.jsonl"
+    (--transcripts can be repeated; it replaces the default globs)
 
 WHY THIS EXISTS
   One shared daemon saves memory, processes, sockets and locks. It does not save tokens:
@@ -45,7 +46,13 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mcp_diet_verify as verify            # noqa: E402
 
-DEFAULT_TRANSCRIPTS = os.path.join("~", ".claude", "projects", "*", "*.jsonl")
+# Main sessions, and the subagent transcripts Claude Code keeps one level deeper
+# (~/.claude/projects/<project>/<sessionId>/subagents/agent-<id>.jsonl). Skipping the
+# second would call a server that only subagents use "unused".
+DEFAULT_TRANSCRIPTS = [
+    os.path.join("~", ".claude", "projects", "*", "*.jsonl"),
+    os.path.join("~", ".claude", "projects", "*", "*", "subagents", "*.jsonl"),
+]
 
 
 def normalise(name):
@@ -135,8 +142,9 @@ def scan(paths, servers, now, days):
 def main(argv=None, now=None):
     ap = argparse.ArgumentParser(description="list MCP servers with no recent tool calls")
     ap.add_argument("--config", help="path to a client config (default: autodetect)")
-    ap.add_argument("--transcripts", default=DEFAULT_TRANSCRIPTS,
-                    help="glob of .jsonl session transcripts (default: %(default)s)")
+    ap.add_argument("--transcripts", action="append", metavar="GLOB",
+                    help="glob of .jsonl session transcripts, repeatable (default: %s)"
+                    % " and ".join(DEFAULT_TRANSCRIPTS))
     ap.add_argument("--days", type=int, default=30, help="window in days (default 30)")
     args = ap.parse_args(argv)
     if args.days < 1:
@@ -148,10 +156,11 @@ def main(argv=None, now=None):
     except ValueError as exc:
         print("FAIL: %s" % exc)
         return 2
-    paths = sorted(glob.glob(os.path.expanduser(args.transcripts)))
+    globs = args.transcripts or DEFAULT_TRANSCRIPTS
+    paths = sorted({p for g in globs for p in glob.glob(os.path.expanduser(g))})
     if not paths:
         print("FAIL: no transcript files match %s -- wrong glob? Nothing was scanned, so "
-              "no server can be called unused." % args.transcripts)
+              "no server can be called unused." % " or ".join(globs))
         return 1
     res = scan(paths, servers, now, args.days)
     print("config: %s (%d server(s))" % (cfg_path, len(servers)))

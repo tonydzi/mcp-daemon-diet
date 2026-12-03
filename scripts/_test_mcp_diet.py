@@ -326,6 +326,31 @@ def test_unused():
     check("a longer name sharing the prefix is not a call",
           "UNUSED" in row(out, "alpha")[0], out)
 
+    home = tempfile.mkdtemp()
+    proj = os.path.join(home, ".claude", "projects", "p1")
+    os.makedirs(os.path.join(proj, "sess1", "subagents"))
+    for rel, tool in (("main.jsonl", "mcp__alpha__ping"),
+                      (os.path.join("sess1", "subagents", "agent-9.jsonl"), "mcp__beta__run")):
+        with open(os.path.join(proj, rel), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(event(tool, 1)) + "\n")
+    cfg = write_config(two)
+    saved = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
+    os.environ["HOME"] = os.environ["USERPROFILE"] = home
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = unused.main(["--config", cfg], now=NOW)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        os.unlink(cfg)
+    out = buf.getvalue()
+    check("the default scan reads main and subagent transcripts",
+          code == 0 and "2 transcript file(s)" in out and "UNUSED" not in out, out)
+
     code, out = run_unused(two, os.path.join(tempfile.mkdtemp(), "*.jsonl"))
     check("a missing transcript folder fails loudly", code == 1 and "no transcript" in out,
           (code, out))
