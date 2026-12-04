@@ -391,6 +391,40 @@ def test_unused():
     check("...a server that did have a counted call stays used",
           "used" in row(out, "beta")[0] and "UNKNOWN" not in row(out, "beta")[0], out)
 
+    # A half-written last line that holds a call must not turn into "UNUSED".
+    cut = json.dumps(event("mcp__alpha__ping", 1))[:-5]
+    code, out = run_unused(two, write_transcripts([cut, event("mcp__beta__run", 1)]))
+    check("a truncated line that held a call makes zero-call servers unknown",
+          "UNUSED" not in out and "UNKNOWN" in row(out, "alpha")[0], out)
+    check("...no removal is recommended and the exit is 1",
+          code == 1 and "remove" not in out and "INCOMPLETE" in out, (code, out))
+    check("...a server with a counted call stays used", "used" in row(out, "beta")[0], out)
+
+    code, out = run_unused(two, write_transcripts(
+        ['{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mc'],
+        [event("mcp__beta__run", 1)]))
+    check("a line cut inside the tool name makes zero-call servers unknown",
+          "UNUSED" not in out and "UNKNOWN" in row(out, "alpha")[0] and code == 1, (code, out))
+
+    code, out = run_unused(two, write_transcripts(["log noise, not json"],
+                                                  [event("mcp__alpha__ping", 1)]))
+    check("a skipped line that cannot hold a call does not block a verdict",
+          code == 0 and "UNUSED" in row(out, "beta")[0] and "INCOMPLETE" not in out, (code, out))
+
+    no_time = event("mcp__alpha__ping", 1)
+    del no_time["timestamp"]
+    code, out = run_unused(two, write_transcripts([no_time, event("mcp__beta__run", 1)]))
+    check("a call with no timestamp makes that server unknown, not unused",
+          "UNUSED" not in out and "UNKNOWN" in row(out, "alpha")[0], out)
+    check("...no removal is recommended and the exit is 1",
+          code == 1 and "remove" not in out and "INCOMPLETE" in out, (code, out))
+    check("...a server with a counted call stays used", "used" in row(out, "beta")[0], out)
+
+    code, out = run_unused(two, write_transcripts([no_time, event("mcp__alpha__ping", 1),
+                                                   event("mcp__beta__run", 1)]))
+    check("an untimed call does not matter once the server has a counted call",
+          code == 0 and "UNKNOWN" not in out and "INCOMPLETE" not in out, (code, out))
+
     big = tempfile.mkdtemp()
     with open(os.path.join(big, "huge.jsonl"), "w", encoding="utf-8") as fh:
         line = json.dumps(event("Bash", 1)) + "\n"

@@ -30,6 +30,14 @@ HOW
   not be read. A scan of nothing would call every server unused, so it is an error. So is
   a scan that could not read every file in full: a server with no counted call is then
   UNKNOWN, not UNUSED, and no removal is recommended. Files are streamed line by line.
+  The same holds when a skipped line could have held a tool call (it is not valid JSON but
+  mentions "mcp_" or "tool_use", or ends inside a tool name, as a transcript still being
+  written does), and for a server whose only matching calls had no readable timestamp.
+  Skipped lines that look like neither (blank-ish noise, log text) are only counted.
+
+  Only the top-level "mcpServers" of the config is read, so per-project servers kept in
+  ~/.claude.json are not listed. The default transcripts are Claude Code sessions, so with
+  a Claude Desktop config "unused" does not describe use in Desktop chats.
 
 WHAT TO CHANGE
   For Claude Code, `disabledMcpServers` (a list of server names, kept per project in
@@ -37,7 +45,8 @@ WHAT TO CHANGE
   off everywhere. This script prints both options and never edits anything.
 
 EXIT  0 = the scan ran (even if servers are unused) | 1 = no transcript found, none
-      could be parsed, or a transcript could not be read in full | 2 = no usable client config | 4 = this script crashed.
+      could be parsed, a transcript could not be read in full, or a server is UNKNOWN
+      (see above) | 2 = no usable client config | 4 = this script crashed.
 Test: _test_mcp_diet.py
 """
 import argparse
@@ -92,17 +101,31 @@ def match_servers(tool_name, by_norm):
     return [norm for norm in by_norm if rest.startswith(norm + "__")]
 
 
+_CUT_NAME = re.compile(r'"name"\s*:\s*"(?:m|mc|mcp|mcp_)?$')
+
+
+def may_hide_call(line):
+    """True when a line that could not be used might have held an MCP tool call.
+
+    A transcript still being written ends in a half line. It matters when it mentions
+    "mcp_" or "tool_use", or when it stops inside the start of a tool name.
+    """
+    return "mcp_" in line or "tool_use" in line or bool(_CUT_NAME.search(line.rstrip()))
+
+
 def scan(paths, servers, now, days):
     """Count MCP tool calls per configured server.
 
-    -> dict(files, events, bad_lines, unreadable [(path, reason)], untimed, ambiguous,
-            calls {name: n in window}, last {name: datetime of newest call, any age})
+    -> dict(files, events, bad_lines, suspect_lines, unreadable [(path, reason)], untimed,
+            untimed_servers {name}, ambiguous, calls {name: n in window},
+            last {name: datetime of newest call, any age})
     """
     by_norm = {}
     for name in servers:
         by_norm.setdefault(normalise(name), []).append(name)
     cutoff = now - datetime.timedelta(days=days)
-    res = {"files": 0, "events": 0, "bad_lines": 0, "unreadable": [], "untimed": 0, "ambiguous": 0,
+    res = {"files": 0, "events": 0, "bad_lines": 0, "suspect_lines": 0, "unreadable": [],
+           "untimed": 0, "untimed_servers": set(), "ambiguous": 0,
            "calls": dict.fromkeys(servers, 0), "last": {}}
     for path in paths:
         try:
@@ -115,9 +138,11 @@ def scan(paths, servers, now, days):
                         event = json.loads(line)
                     except ValueError:
                         res["bad_lines"] += 1
+                        res["suspect_lines"] += may_hide_call(line)
                         continue
                     if not isinstance(event, dict):
                         res["bad_lines"] += 1
+                        res["suspect_lines"] += may_hide_call(line)
                         continue
                     res["events"] += 1
                     message = event.get("message")
@@ -134,6 +159,7 @@ def scan(paths, servers, now, days):
                             continue
                         if when is None:
                             res["untimed"] += 1
+                            res["untimed_servers"].update(names)
                             continue
                         if len(names) > 1 and when >= cutoff:
                             res["ambiguous"] += 1
@@ -180,8 +206,12 @@ def main(argv=None, now=None):
         print("  could not read %s: %s" % (path, reason))
     if res["bad_lines"]:
         print("  skipped %d line(s) that were not a JSON object" % res["bad_lines"])
+    if res["suspect_lines"]:
+        print("  %d of the skipped line(s) could have held an MCP call (cut off or "
+              "unreadable)" % res["suspect_lines"])
     if res["untimed"]:
-        print("  ignored %d MCP call(s) with no readable timestamp" % res["untimed"])
+        print("  ignored %d MCP call(s) with no readable timestamp (%s)"
+              % (res["untimed"], ", ".join(sorted(res["untimed_servers"]))))
     if res["ambiguous"]:
         print("  %d MCP call(s) could belong to more than one configured server (the name "
               "does not say where the server part ends); every candidate is counted as used"
@@ -193,23 +223,33 @@ def main(argv=None, now=None):
 
     width = max([len("server")] + [len(n) for n in servers])
     print("%-*s  %6s  %-10s  %s" % (width, "server", "calls", "last call", "verdict"))
-    # A transcript that could not be read in full may hold calls to any server, so a server
-    # with no counted call is "unknown", not unused, and nothing is recommended for removal.
-    incomplete = bool(res["unreadable"])
+    # A transcript that could not be read in full, or a skipped line that may have held a
+    # call, can hide a call to any server. A call with no timestamp hides one for that server.
+    # A server with no counted call is then "unknown", not unused, and nothing is
+    # recommended for removal.
+    incomplete = bool(res["unreadable"] or res["suspect_lines"])
     unused = []
+    unknown = []
     for name in sorted(servers):
         n = res["calls"][name]
         last = res["last"].get(name)
+        if n:
+            verdict = "used"
+        elif incomplete or name in res["untimed_servers"]:
+            verdict = "UNKNOWN"
+            unknown.append(name)
+        else:
+            verdict = "UNUSED"
+            unused.append(name)
         print("%-*s  %6d  %-10s  %s" % (width, name, n,
                                         last.strftime("%Y-%m-%d") if last else "never",
-                                        "used" if n else
-                                        "UNKNOWN" if incomplete else "UNUSED"))
-        if not n:
-            unused.append(name)
-    if incomplete:
-        print("INCOMPLETE: %d transcript file(s) could not be read in full, so %d server(s) with "
-              "no counted call may still be in use. No removal is recommended; fix the files "
-              "above and run again." % (len(res["unreadable"]), len(unused)))
+                                        verdict))
+    if res["unreadable"] or unknown:
+        print("INCOMPLETE: %d server(s) with no counted call may still be in use (%d file(s) "
+              "could not be read in full, %d skipped line(s) may have held a call, %d call(s) "
+              "had no timestamp). No removal is recommended for them; fix the input above and "
+              "run again." % (len(unknown), len(res["unreadable"]), res["suspect_lines"],
+                              res["untimed"]))
         return 1
     for name in unused:
         print('  %s: remove "mcpServers.%s" or add "%s" to disabledMcpServers for this '

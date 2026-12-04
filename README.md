@@ -127,7 +127,7 @@ teammate.
 | [`daemon/windows/watchdog.ps1`](daemon/windows/watchdog.ps1) | the careful watchdog: two probes, false alarms logged not "healed", evidence before action |
 | [`scripts/mcp_diet_measure.py`](scripts/mcp_diet_measure.py) | before/after: copies, memory, redundancy - stdlib only |
 | [`scripts/mcp_diet_verify.py`](scripts/mcp_diet_verify.py) | proof: config is off stdio **and** the daemon actually answers |
-| [`scripts/mcp_diet_unused.py`](scripts/mcp_diet_unused.py) | the only way to actually save tokens: lists configured servers with zero calls in your recent transcripts, and the config entry to turn off - stdlib only, read-only |
+| [`scripts/mcp_diet_unused.py`](scripts/mcp_diet_unused.py) | the step that actually saves tokens (a server you never call is not loaded): lists configured servers with zero calls in your recent transcripts, and the config entry to turn off - stdlib only, read-only |
 | [`docs/GOTCHAS.md`](docs/GOTCHAS.md) | thirteen dated failures, each with its fix |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | what changes when a per-session child becomes a machine-wide service |
 | [`patches/README.md`](patches/README.md) | for stdio-only servers: how to add a transport switch, and get it upstreamed |
