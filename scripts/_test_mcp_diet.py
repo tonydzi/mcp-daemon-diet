@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Regression tests for mcp_diet_measure.py and mcp_diet_verify.py.
+"""Regression tests for mcp_diet_measure.py, mcp_diet_verify.py and mcp_diet_unused.py.
 
     python _test_mcp_diet.py          # exit 0 = all green, 1 = something regressed
 
@@ -12,17 +12,22 @@ The cases are written to FAIL on a broken checker, not merely to pass on a worki
 a stdio server, a dead port and a zombie (listening but not answering HTTP) must each be
 reported, and a config with none of those must come back clean.
 """
+import contextlib
+import datetime
+import io
 import json
 import os
 import socket
 import sys
 import tempfile
+import tracemalloc
 import threading
 import http.server
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mcp_diet_measure as measure          # noqa: E402
 import mcp_diet_verify as verify            # noqa: E402
+import mcp_diet_unused as unused            # noqa: E402
 
 FAILURES = []
 
@@ -240,9 +245,224 @@ def test_measure():
     check("empty process list is handled", (servers, wrappers, blind) == ({}, [], 0))
 
 
+# ------------------------------------------------------------------- unused
+NOW = datetime.datetime(2026, 6, 30, 12, 0, tzinfo=datetime.timezone.utc)
+
+
+def event(tool, days_ago, kind="assistant"):
+    when = NOW - datetime.timedelta(days=days_ago)
+    return {"type": kind, "timestamp": when.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            "message": {"role": kind, "content": [
+                {"type": "text", "text": "synthetic"},
+                {"type": "tool_use", "id": "t1", "name": tool, "input": {}}]}}
+
+
+def write_transcripts(*files):
+    """Each file is a list of event dicts (or raw strings) -> glob for the temp folder."""
+    folder = tempfile.mkdtemp()
+    for i, lines in enumerate(files):
+        with open(os.path.join(folder, "s%d.jsonl" % i), "w", encoding="utf-8") as fh:
+            for line in lines:
+                fh.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
+    return os.path.join(folder, "*.jsonl")
+
+
+def run_unused(servers, transcripts, days=30):
+    """-> (exit code, stdout text) of mcp_diet_unused.main on a throwaway config."""
+    cfg = write_config(servers)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = unused.main(["--config", cfg, "--transcripts", transcripts,
+                                "--days", str(days)], now=NOW)
+    finally:
+        os.unlink(cfg)
+    return code, buf.getvalue()
+
+
+def row(out, name):
+    return [ln for ln in out.splitlines() if ln.startswith(name + " ")]
+
+
+def test_unused():
+    print("mcp_diet_unused")
+    two = {"alpha": {"command": "x"}, "beta": {"command": "y"}}
+
+    code, out = run_unused(two, write_transcripts([event("mcp__alpha__ping", 1)]))
+    check("a server called once is used", code == 0 and "used" in row(out, "alpha")[0]
+          and "UNUSED" not in row(out, "alpha")[0], out)
+    check("a configured server with zero calls is reported unused",
+          "UNUSED" in row(out, "beta")[0], out)
+    check("the unused server gets its config line, the used one does not",
+          'remove "mcpServers.beta"' in out and 'remove "mcpServers.alpha"' not in out, out)
+    check("the report says how much it scanned", "1 transcript file(s), 1 event(s)" in out,
+          out)
+
+    code, out = run_unused(two, write_transcripts([event("mcp__alpha__ping", 45)]))
+    check("a call outside the window counts as unused",
+          code == 0 and "UNUSED" in row(out, "alpha")[0], out)
+    check("the last-called date still shows the old call", "2026-05-16" in out, out)
+
+    code, out = run_unused(two, write_transcripts([event("mcp__alpha__ping", 45)]), days=60)
+    check("a wider window brings the old call back", "UNUSED" not in row(out, "alpha")[0],
+          out)
+
+    odd = {"my-server": {"command": "x"}, "my.server": {"command": "y"},
+           "a b": {"command": "z"}}
+    code, out = run_unused(odd, write_transcripts([event("mcp__my-server__t", 1),
+                                                   event("mcp__my_server__t", 2),
+                                                   event("mcp__a_b__t", 3)]))
+    check("a hyphenated name is matched", "UNUSED" not in row(out, "my-server")[0], out)
+    check("a dotted name is matched through the _ normalisation",
+          "UNUSED" not in row(out, "my.server")[0], out)
+    check("a name with a space is matched", "UNUSED" not in row(out, "a b")[0], out)
+
+    code, out = run_unused({"a": {}, "a__b": {}},
+                           write_transcripts([event("mcp__a__b__tool", 1)]))
+    check("an ambiguous boundary counts every candidate as used, never recommends removing one",
+          "UNUSED" not in row(out, "a")[0] and "UNUSED" not in row(out, "a__b")[0], out)
+    check("the report says how many calls were ambiguous",
+          "1 MCP call(s) could belong to more than one configured server" in out, out)
+
+    code, out = run_unused({"a": {}, "a__b": {}, "c": {}},
+                           write_transcripts([event("mcp__a__tool", 1)]))
+    check("a call that fits one server only is not called ambiguous",
+          "UNUSED" in row(out, "a__b")[0] and "could belong" not in out, out)
+
+    code, out = run_unused(two, write_transcripts(
+        [event("mcp__alphabet__ping", 1), event("Bash", 1)]))
+    check("a longer name sharing the prefix is not a call",
+          "UNUSED" in row(out, "alpha")[0], out)
+
+    home = tempfile.mkdtemp()
+    proj = os.path.join(home, ".claude", "projects", "p1")
+    os.makedirs(os.path.join(proj, "sess1", "subagents"))
+    for rel, tool in (("main.jsonl", "mcp__alpha__ping"),
+                      (os.path.join("sess1", "subagents", "agent-9.jsonl"), "mcp__beta__run")):
+        with open(os.path.join(proj, rel), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(event(tool, 1)) + "\n")
+    cfg = write_config(two)
+    saved = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
+    os.environ["HOME"] = os.environ["USERPROFILE"] = home
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = unused.main(["--config", cfg], now=NOW)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        os.unlink(cfg)
+    out = buf.getvalue()
+    check("the default scan reads main and subagent transcripts",
+          code == 0 and "2 transcript file(s)" in out and "UNUSED" not in out, out)
+
+    code, out = run_unused(two, os.path.join(tempfile.mkdtemp(), "*.jsonl"))
+    check("a missing transcript folder fails loudly", code == 1 and "no transcript" in out,
+          (code, out))
+    check("...and does not print a verdict table", "UNUSED" not in out, out)
+
+    code, out = run_unused(two, write_transcripts([]))
+    check("an empty transcript fails loudly", code == 1 and "UNUSED" not in out,
+          (code, out))
+
+    code, out = run_unused(two, write_transcripts(["not json", "[1, 2]"]))
+    check("a transcript with nothing parseable fails loudly",
+          code == 1 and "UNUSED" not in out, (code, out))
+
+    code, out = run_unused(two, write_transcripts(["not json"],
+                                                  [event("mcp__alpha__ping", 1)]))
+    check("one bad file does not hide the good one",
+          code == 0 and "UNUSED" not in row(out, "alpha")[0]
+          and "1 line(s)" in out, (code, out))
+
+    folder = os.path.dirname(write_transcripts([event("mcp__beta__run", 1)]))
+    with open(os.path.join(folder, "s1.jsonl"), "wb") as fh:
+        fh.write(json.dumps(event("mcp__alpha__ping", 1)).encode("utf-8") + b"\n\xff\xfe\n")
+    code, out = run_unused(two, os.path.join(folder, "*.jsonl"))
+    check("a transcript cut short by bad bytes makes zero-call servers unknown, not unused",
+          "UNUSED" not in out and "UNKNOWN" in row(out, "alpha")[0] + row(out, "beta")[0],
+          out)
+    check("...no removal is recommended and the exit is 1",
+          code == 1 and "remove" not in out and "INCOMPLETE" in out and "could not read" in out,
+          (code, out))
+    check("...a server that did have a counted call stays used",
+          "used" in row(out, "beta")[0] and "UNKNOWN" not in row(out, "beta")[0], out)
+
+    # A half-written last line that holds a call must not turn into "UNUSED".
+    cut = json.dumps(event("mcp__alpha__ping", 1))[:-5]
+    code, out = run_unused(two, write_transcripts([cut, event("mcp__beta__run", 1)]))
+    check("a truncated line that held a call makes zero-call servers unknown",
+          "UNUSED" not in out and "UNKNOWN" in row(out, "alpha")[0], out)
+    check("...no removal is recommended and the exit is 1",
+          code == 1 and "remove" not in out and "INCOMPLETE" in out, (code, out))
+    check("...a server with a counted call stays used", "used" in row(out, "beta")[0], out)
+
+    code, out = run_unused(two, write_transcripts(
+        ['{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mc'],
+        [event("mcp__beta__run", 1)]))
+    check("a line cut inside the tool name makes zero-call servers unknown",
+          "UNUSED" not in out and "UNKNOWN" in row(out, "alpha")[0] and code == 1, (code, out))
+
+    code, out = run_unused(two, write_transcripts(["log noise, not json"],
+                                                  [event("mcp__alpha__ping", 1)]))
+    check("a skipped line that cannot hold a call does not block a verdict",
+          code == 0 and "UNUSED" in row(out, "beta")[0] and "INCOMPLETE" not in out, (code, out))
+
+    no_time = event("mcp__alpha__ping", 1)
+    del no_time["timestamp"]
+    code, out = run_unused(two, write_transcripts([no_time, event("mcp__beta__run", 1)]))
+    check("a call with no timestamp makes that server unknown, not unused",
+          "UNUSED" not in out and "UNKNOWN" in row(out, "alpha")[0], out)
+    check("...no removal is recommended and the exit is 1",
+          code == 1 and "remove" not in out and "INCOMPLETE" in out, (code, out))
+    check("...a server with a counted call stays used", "used" in row(out, "beta")[0], out)
+
+    code, out = run_unused(two, write_transcripts([no_time, event("mcp__alpha__ping", 1),
+                                                   event("mcp__beta__run", 1)]))
+    check("an untimed call does not matter once the server has a counted call",
+          code == 0 and "UNKNOWN" not in out and "INCOMPLETE" not in out, (code, out))
+
+    big = tempfile.mkdtemp()
+    with open(os.path.join(big, "huge.jsonl"), "w", encoding="utf-8") as fh:
+        line = json.dumps(event("Bash", 1)) + "\n"
+        for _ in range(60000):
+            fh.write(line)
+    tracemalloc.start()
+    run_unused(two, os.path.join(big, "*.jsonl"))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    size = os.path.getsize(os.path.join(big, "huge.jsonl"))
+    check("a large transcript is streamed, not loaded whole (%d MB file)" % (size >> 20),
+          peak < size // 4, (peak, size))
+
+    cfg = write_config(two)
+    buf = io.StringIO()
+    before = open(cfg, encoding="utf-8").read()
+    with contextlib.redirect_stdout(buf):
+        unused.main(["--config", cfg, "--transcripts", write_transcripts(
+            [event("mcp__alpha__ping", 1)])], now=NOW)
+    check("the config is never edited",
+          open(cfg, encoding="utf-8").read() == before, before)
+    os.unlink(cfg)
+
+    code, out = run_unused({}, write_transcripts([event("Bash", 1)]))
+    check("a config with no servers is handled", code == 0 and "0 of 0" in out, out)
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = unused.main(["--config", os.path.join(tempfile.mkdtemp(), "nope.json"),
+                            "--transcripts", write_transcripts([event("Bash", 1)])],
+                           now=NOW)
+    check("a missing config is exit 2, not a clean scan", code == 2, buf.getvalue())
+
+
 if __name__ == "__main__":
     test_verify()
     test_measure()
+    test_unused()
     print("\n%s" % ("ALL GREEN" if not FAILURES
                     else "%d FAILED: %s" % (len(FAILURES), ", ".join(FAILURES))))
     sys.exit(1 if FAILURES else 0)
