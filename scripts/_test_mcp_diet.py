@@ -318,8 +318,15 @@ def test_unused():
 
     code, out = run_unused({"a": {}, "a__b": {}},
                            write_transcripts([event("mcp__a__b__tool", 1)]))
-    check("the longest server name wins, a prefix does not steal the call",
-          "UNUSED" in row(out, "a")[0] and "UNUSED" not in row(out, "a__b")[0], out)
+    check("an ambiguous boundary counts every candidate as used, never recommends removing one",
+          "UNUSED" not in row(out, "a")[0] and "UNUSED" not in row(out, "a__b")[0], out)
+    check("the report says how many calls were ambiguous",
+          "1 MCP call(s) could belong to more than one configured server" in out, out)
+
+    code, out = run_unused({"a": {}, "a__b": {}, "c": {}},
+                           write_transcripts([event("mcp__a__tool", 1)]))
+    check("a call that fits one server only is not called ambiguous",
+          "UNUSED" in row(out, "a__b")[0] and "could belong" not in out, out)
 
     code, out = run_unused(two, write_transcripts(
         [event("mcp__alphabet__ping", 1), event("Bash", 1)]))

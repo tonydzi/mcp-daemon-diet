@@ -20,6 +20,9 @@ HOW
      call. A client replaces every character outside letters, digits, "_" and "-" in the
      server name with "_" when it builds the tool name, so the configured name is
      normalised the same way before matching ("my.server" -> "my_server").
+     When two configured names share a prefix ("a" and "a__b") the tool name cannot say
+     which one was called, so every candidate counts as called: the script prefers a missed
+     removal to recommending that you remove a server that is in use.
   3. Window: only events whose `timestamp` is within the last --days count as calls. The
      last-called date ignores the window, so you can see HOW stale an unused server is.
 
@@ -73,29 +76,31 @@ def parse_time(value):
     return when.astimezone(datetime.timezone.utc)
 
 
-def match_server(tool_name, by_norm):
-    """'mcp__<server>__<tool>' -> normalised server key, longest match wins; else None."""
+def match_servers(tool_name, by_norm):
+    """'mcp__<server>__<tool>' -> every normalised server key that can have produced it.
+
+    A tool name cannot say where the server part ends: with both "a" and "a__b" configured,
+    "mcp__a__b__tool" is a call to "a__b" or to "a" with a tool named "b__tool". All
+    candidates are returned and the caller counts each one as called, so an ambiguous call
+    can never make a used server look unused. [] when it is not an MCP call of any of them.
+    """
     if not isinstance(tool_name, str) or not tool_name.startswith("mcp__"):
-        return None
+        return []
     rest = tool_name[len("mcp__"):]
-    best = None
-    for norm in by_norm:
-        if rest.startswith(norm + "__") and (best is None or len(norm) > len(best)):
-            best = norm
-    return best
+    return [norm for norm in by_norm if rest.startswith(norm + "__")]
 
 
 def scan(paths, servers, now, days):
     """Count MCP tool calls per configured server.
 
-    -> dict(files, events, bad_lines, unreadable [(path, reason)], untimed,
+    -> dict(files, events, bad_lines, unreadable [(path, reason)], untimed, ambiguous,
             calls {name: n in window}, last {name: datetime of newest call, any age})
     """
     by_norm = {}
     for name in servers:
         by_norm.setdefault(normalise(name), []).append(name)
     cutoff = now - datetime.timedelta(days=days)
-    res = {"files": 0, "events": 0, "bad_lines": 0, "unreadable": [], "untimed": 0,
+    res = {"files": 0, "events": 0, "bad_lines": 0, "unreadable": [], "untimed": 0, "ambiguous": 0,
            "calls": dict.fromkeys(servers, 0), "last": {}}
     for path in paths:
         try:
@@ -125,13 +130,16 @@ def scan(paths, servers, now, days):
             for block in content:
                 if not isinstance(block, dict) or block.get("type") != "tool_use":
                     continue
-                norm = match_server(block.get("name"), by_norm)
-                if norm is None:
+                names = [name for norm in match_servers(block.get("name"), by_norm)
+                         for name in by_norm[norm]]
+                if not names:
                     continue
                 if when is None:
                     res["untimed"] += 1
                     continue
-                for name in by_norm[norm]:
+                if len(names) > 1 and when >= cutoff:
+                    res["ambiguous"] += 1
+                for name in names:
                     if name not in res["last"] or when > res["last"][name]:
                         res["last"][name] = when
                     if when >= cutoff:
@@ -172,6 +180,10 @@ def main(argv=None, now=None):
         print("  skipped %d line(s) that were not a JSON object" % res["bad_lines"])
     if res["untimed"]:
         print("  ignored %d MCP call(s) with no readable timestamp" % res["untimed"])
+    if res["ambiguous"]:
+        print("  %d MCP call(s) could belong to more than one configured server (the name "
+              "does not say where the server part ends); every candidate is counted as used"
+              % res["ambiguous"])
     if res["events"] == 0:
         print("FAIL: no events could be parsed from %d file(s). Nothing was scanned, so "
               "no server can be called unused." % len(paths))
