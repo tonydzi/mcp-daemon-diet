@@ -27,15 +27,17 @@ HOW
      last-called date ignores the window, so you can see HOW stale an unused server is.
 
   The report says how many transcript files and events were scanned and which files could
-  not be read. A scan of nothing would call every server unused, so it is an error.
+  not be read. A scan of nothing would call every server unused, so it is an error. So is
+  a scan that could not read every file in full: a server with no counted call is then
+  UNKNOWN, not UNUSED, and no removal is recommended. Files are streamed line by line.
 
 WHAT TO CHANGE
   For Claude Code, `disabledMcpServers` (a list of server names, kept per project in
   ~/.claude.json) turns a server off for one project; removing "mcpServers.<name>" turns it
   off everywhere. This script prints both options and never edits anything.
 
-EXIT  0 = the scan ran (even if servers are unused) | 1 = no transcript found, or none
-      could be parsed | 2 = no usable client config | 4 = this script crashed.
+EXIT  0 = the scan ran (even if servers are unused) | 1 = no transcript found, none
+      could be parsed, or a transcript could not be read in full | 2 = no usable client config | 4 = this script crashed.
 Test: _test_mcp_diet.py
 """
 import argparse
@@ -105,45 +107,45 @@ def scan(paths, servers, now, days):
     for path in paths:
         try:
             with open(path, encoding="utf-8") as fh:
-                lines = list(fh)
+                # Stream: memory depends on one event, not on the whole transcript.
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        res["bad_lines"] += 1
+                        continue
+                    if not isinstance(event, dict):
+                        res["bad_lines"] += 1
+                        continue
+                    res["events"] += 1
+                    message = event.get("message")
+                    content = message.get("content") if isinstance(message, dict) else None
+                    if not isinstance(content, list):
+                        continue
+                    when = parse_time(event.get("timestamp"))
+                    for block in content:
+                        if not isinstance(block, dict) or block.get("type") != "tool_use":
+                            continue
+                        names = [name for norm in match_servers(block.get("name"), by_norm)
+                                 for name in by_norm[norm]]
+                        if not names:
+                            continue
+                        if when is None:
+                            res["untimed"] += 1
+                            continue
+                        if len(names) > 1 and when >= cutoff:
+                            res["ambiguous"] += 1
+                        for name in names:
+                            if name not in res["last"] or when > res["last"][name]:
+                                res["last"][name] = when
+                            if when >= cutoff:
+                                res["calls"][name] += 1
+                res["files"] += 1
         except (OSError, UnicodeDecodeError) as exc:
+            # Calls before the bad spot were counted; the rest of the file was not seen.
             res["unreadable"].append((path, str(exc)))
-            continue
-        res["files"] += 1
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                res["bad_lines"] += 1
-                continue
-            if not isinstance(event, dict):
-                res["bad_lines"] += 1
-                continue
-            res["events"] += 1
-            message = event.get("message")
-            content = message.get("content") if isinstance(message, dict) else None
-            if not isinstance(content, list):
-                continue
-            when = parse_time(event.get("timestamp"))
-            for block in content:
-                if not isinstance(block, dict) or block.get("type") != "tool_use":
-                    continue
-                names = [name for norm in match_servers(block.get("name"), by_norm)
-                         for name in by_norm[norm]]
-                if not names:
-                    continue
-                if when is None:
-                    res["untimed"] += 1
-                    continue
-                if len(names) > 1 and when >= cutoff:
-                    res["ambiguous"] += 1
-                for name in names:
-                    if name not in res["last"] or when > res["last"][name]:
-                        res["last"][name] = when
-                    if when >= cutoff:
-                        res["calls"][name] += 1
     return res
 
 
@@ -191,15 +193,24 @@ def main(argv=None, now=None):
 
     width = max([len("server")] + [len(n) for n in servers])
     print("%-*s  %6s  %-10s  %s" % (width, "server", "calls", "last call", "verdict"))
+    # A transcript that could not be read in full may hold calls to any server, so a server
+    # with no counted call is "unknown", not unused, and nothing is recommended for removal.
+    incomplete = bool(res["unreadable"])
     unused = []
     for name in sorted(servers):
         n = res["calls"][name]
         last = res["last"].get(name)
         print("%-*s  %6d  %-10s  %s" % (width, name, n,
                                         last.strftime("%Y-%m-%d") if last else "never",
-                                        "used" if n else "UNUSED"))
+                                        "used" if n else
+                                        "UNKNOWN" if incomplete else "UNUSED"))
         if not n:
             unused.append(name)
+    if incomplete:
+        print("INCOMPLETE: %d transcript file(s) could not be read in full, so %d server(s) with "
+              "no counted call may still be in use. No removal is recommended; fix the files "
+              "above and run again." % (len(res["unreadable"]), len(unused)))
+        return 1
     for name in unused:
         print('  %s: remove "mcpServers.%s" or add "%s" to disabledMcpServers for this '
               'project (this script edits nothing)' % (cfg_path, name, name))

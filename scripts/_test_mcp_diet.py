@@ -20,6 +20,7 @@ import os
 import socket
 import sys
 import tempfile
+import tracemalloc
 import threading
 import http.server
 
@@ -376,6 +377,32 @@ def test_unused():
     check("one bad file does not hide the good one",
           code == 0 and "UNUSED" not in row(out, "alpha")[0]
           and "1 line(s)" in out, (code, out))
+
+    folder = os.path.dirname(write_transcripts([event("mcp__beta__run", 1)]))
+    with open(os.path.join(folder, "s1.jsonl"), "wb") as fh:
+        fh.write(json.dumps(event("mcp__alpha__ping", 1)).encode("utf-8") + b"\n\xff\xfe\n")
+    code, out = run_unused(two, os.path.join(folder, "*.jsonl"))
+    check("a transcript cut short by bad bytes makes zero-call servers unknown, not unused",
+          "UNUSED" not in out and "UNKNOWN" in row(out, "alpha")[0] + row(out, "beta")[0],
+          out)
+    check("...no removal is recommended and the exit is 1",
+          code == 1 and "remove" not in out and "INCOMPLETE" in out and "could not read" in out,
+          (code, out))
+    check("...a server that did have a counted call stays used",
+          "used" in row(out, "beta")[0] and "UNKNOWN" not in row(out, "beta")[0], out)
+
+    big = tempfile.mkdtemp()
+    with open(os.path.join(big, "huge.jsonl"), "w", encoding="utf-8") as fh:
+        line = json.dumps(event("Bash", 1)) + "\n"
+        for _ in range(60000):
+            fh.write(line)
+    tracemalloc.start()
+    run_unused(two, os.path.join(big, "*.jsonl"))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    size = os.path.getsize(os.path.join(big, "huge.jsonl"))
+    check("a large transcript is streamed, not loaded whole (%d MB file)" % (size >> 20),
+          peak < size // 4, (peak, size))
 
     cfg = write_config(two)
     buf = io.StringIO()
