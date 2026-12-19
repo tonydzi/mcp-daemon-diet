@@ -244,6 +244,20 @@ def test_measure():
     servers, wrappers, blind = measure.collect([], markers={}, owners={})
     check("empty process list is handled", (servers, wrappers, blind) == ({}, [], 0))
 
+    import subprocess
+    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_diet_measure.py")
+    help_res = subprocess.run([sys.executable, script_path, "--help"],
+                              capture_output=True, text=True, timeout=15)
+    check("--help exits 0 and prints usage for --json and --all",
+          help_res.returncode == 0 and "--json" in help_res.stdout and "--all" in help_res.stdout
+          and "No MCP server processes found" not in help_res.stdout,
+          (help_res.returncode, help_res.stdout))
+    bad_res = subprocess.run([sys.executable, script_path, "--jsn"],
+                             capture_output=True, text=True, timeout=15)
+    check("unknown flag exits 2 with unrecognized arguments error",
+          bad_res.returncode == 2 and "unrecognized arguments" in bad_res.stderr,
+          (bad_res.returncode, bad_res.stderr))
+
 
 # ------------------------------------------------------------------- unused
 NOW = datetime.datetime(2026, 6, 30, 12, 0, tzinfo=datetime.timezone.utc)
