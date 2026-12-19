@@ -32,6 +32,7 @@ WHAT IT CANNOT SEE (stated, not hidden)
 STDLIB ONLY, read-only, no network. Windows via CIM, macOS/Linux via `ps`.
 Exit 0 = measured (even if nothing found), 4 = the script itself crashed.
 """
+import argparse
 import json
 import os
 import re
@@ -374,9 +375,16 @@ def report(servers, wrappers, blind=0, show_all=False, out=sys.stdout):
     return {"servers": rows, "wrappers": {"count": len(wrappers), "sum_mb": wrap_mb}}
 
 
-def main(argv):
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="measure duplicate MCP server copies and resident memory"
+    )
+    ap.add_argument("--json", action="store_true", help="output machine-readable JSON")
+    ap.add_argument("--all", action="store_true", help="also list every matched process")
+    args = ap.parse_args(argv)
+
     servers, wrappers, blind = collect(list_processes())
-    if "--json" in argv:
+    if args.json:
         print(json.dumps({"servers": rows_for(servers),
                           "wrappers": {"count": len(wrappers),
                                        "sum_mb": round(mb(sum(w[2] for w in wrappers)), 1)},
@@ -386,7 +394,7 @@ def main(argv):
         print("No MCP server processes found. Either nothing is running, or this machine\n"
               "names them in a way the 'mcp' match misses -- check with --all.")
         return 0
-    report(servers, wrappers, blind=blind, show_all="--all" in argv)
+    report(servers, wrappers, blind=blind, show_all=args.all)
     return 0
 
 
